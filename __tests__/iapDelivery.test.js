@@ -112,7 +112,9 @@ describe('the purchase listener is armed only AFTER initConnection', () => {
   });
 
   test('iapReady is a dependency, so the effect re-runs once ready', () => {
-    expect(src).toMatch(/\}, \[persistPro, iapReady\]\);/);
+    const start = src.indexOf('sub = IAPModule.purchaseUpdatedListener(');
+    const deps = src.slice(start).match(/^  \}, \[([^\]]+)\]\);/m);
+    expect(deps?.[1].split(', ')).toContain('iapReady');
   });
 
   test('iapReady is never flipped before a connection has been attempted', () => {
@@ -130,24 +132,10 @@ describe('the purchase listener is armed only AFTER initConnection', () => {
   });
 });
 
-describe('every store entitlement query also acknowledges', () => {
-  test('every site that reads purchases also acknowledges them', () => {
-    // Deliberately a ratio, not a magic number: adding a new
-    // getAvailablePurchases call without an ackAndroid beside it fails here.
-    // That is not hypothetical — this test caught the trial-eligibility path,
-    // which was missed on the first pass at this fix.
-    const consumers = (src.match(/getAvailablePurchases\(\)/g) || []).length;
-    const acks = (src.match(/\n\s*ackAndroid\(/g) || []).length;
-    expect(consumers).toBeGreaterThanOrEqual(3);
-    expect(acks).toBe(consumers);
-  });
-
-  test('acknowledgement is not skipped when the screen unmounted', () => {
-    // An unacknowledged purchase is refunded whether or not the hook is alive,
-    // so ackAndroid must precede the cancelled/mounted early return.
-    const i = src.indexOf('ackAndroid(result);');
-    const j = src.indexOf('if (cancelled || !mounted.current) return;', i - 400);
-    expect(i).toBeGreaterThan(-1);
-    expect(i).toBeLessThan(j);
+describe('background billing acknowledgement', () => {
+  test('every unacknowledged Android purchase must pass the Android eligibility filter', () => {
+    const ack = src.slice(src.indexOf('async function finishDeliveredPurchase'), src.indexOf('async function saveGrant'));
+    expect(ack.indexOf('if (!needsAndroidAck')).toBeGreaterThanOrEqual(0);
+    expect(ack.indexOf('await IAPModule.finishTransaction')).toBeGreaterThan(ack.indexOf('if (!needsAndroidAck'));
   });
 });

@@ -1,6 +1,6 @@
 /**
  * useIAP — Crash-safe IAP hook (HARDENED for iOS beta + Android Play Billing).
- * Returns: { isPro, isPurchasing, product, products, selectedTier, setSelectedTier,
+ * Returns: { isPro, ownedPlan, ownedPlanSource, isPurchasing, product, products, selectedTier, setSelectedTier,
  *            trialEligible, purchase, restore, lastPurchaseError, clearPurchaseError }
  *
  * Android-specific notes:
@@ -15,12 +15,12 @@
  *     base plan in subscriptionOfferDetails[].
  */
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import { Alert } from '../utils/fieldAlert';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   detectFreeTrial, hasPriorSubscription, getAndroidTrialOfferToken, entitlingSku,
-  needsAndroidAck, canConfirmNoEntitlement,
+  needsAndroidAck, canConfirmNoEntitlement, isEntitlingPurchase, isRevokedIOS, iosTransactionIdentity,
   PRO_PRODUCT_ID, SUB_MONTHLY_ID, SUB_ANNUAL_ID, tierToSku, isSubTier,
 } from '../utils/iapOffers';
 
@@ -41,6 +41,13 @@ const PRO_VALIDATED   = 'rg_pro_validated_v2';
 const PRO_PRODUCT_KEY = 'rg_pro_product_v1';
 // Epoch-ms of the last time the store POSITIVELY confirmed the entitlement.
 const PRO_VERIFIED_AT = 'rg_pro_verified_at_v1';
+// Local identity lets a verified refund affect only the matching entitlement.
+// Existing purchases without this metadata remain protected when ambiguous.
+const PRO_TRANSACTION_KEY = 'rg_pro_transaction_v1';
+// Preserve a matching verified refund across an offline restart until a
+// complete query can check for another paid entitlement. Never sent anywhere.
+const PRO_PENDING_REVOCATION = 'rg_pro_pending_revocation_v1';
+const FOREGROUND_RECHECK_MS = 60 * 1000;
 // A subscription unlock survives this long past its last positive store
 // confirmation before a confirmed-absent entitlement re-locks Pro. Generous
 // on purpose: this is a field app — never punish a user for being off-grid,
@@ -66,12 +73,26 @@ const ALL_PRODUCT_IDS = [...INAPP_IDS, ...SUB_IDS, SUB_ANNUAL_ID];
 
 const isAndroid = Platform.OS === 'android';
 
-// Android PENDING (purchaseState 2) means the payment has NOT completed, e.g.
-// cash or delayed-card flows. The purchase path already refuses to unlock on
-// it; the restore/entitlement paths must refuse too, or abandoning a payment
-// grants Pro permanently.
-const isPendingAndroid = (p) =>
-  isAndroid && p?.purchaseStateAndroid != null && Number(p.purchaseStateAndroid) === 2;
+const identityKey = identity => identity ? `${identity.productId}:${identity.transactionId}` : null;
+const receiptFor = p => p.transactionReceipt || p.transactionId || p.purchaseToken || p.purchaseTokenAndroid || 'verified';
+const planForSku = sku => sku === PRO_PRODUCT_ID ? 'lifetime' :
+  sku === SUB_MONTHLY_ID ? 'monthly' : sku === SUB_ANNUAL_ID ? 'annual' : 'unknown';
+// Shopping selection never establishes ownership. Existing subscribers may
+// voluntarily buy Lifetime; permanent or ambiguous old grants need no checkout.
+const canPurchaseForRecord = (record, sku) => !record.unlocked ||
+  ((record.sku === SUB_MONTHLY_ID || record.sku === SUB_ANNUAL_ID) && sku === PRO_PRODUCT_ID);
+
+// The native error event and requestPurchase promise can report the same
+// deferral in either order. Scope the notice to a checkout, never the session,
+// so retrying still gives feedback and unrelated errors remain visible.
+const showPaymentPending = attempt => {
+  if (attempt?.pendingNotified) return false;
+  if (attempt) attempt.pendingNotified = true;
+  try {
+    Alert.alert(i18n.t('iap.paymentPendingTitle'), i18n.t('iap.paymentPendingBody'));
+  } catch {}
+  return true;
+};
 
 // Safely require expo-iap — handles unavailability on iOS beta
 let IAPModule = null;
@@ -99,29 +120,58 @@ const getAndroidOfferToken = (subProduct) => {
   return first?.offerToken || null;
 };
 
-// ── Android acknowledgement retry ───────────────────────────────────────────
-// finishTransaction IS the acknowledgement on Android, and Play auto-refunds
-// anything left unacknowledged for 72 h. It was only ever called downstream of
-// a live requestPurchase, so a purchase that settled while the app was closed
-// reached us through getAvailablePurchases alone: Pro unlocked, never
-// acknowledged, silently refunded three days later. Retry for every owned
-// purchase the store still reports as unacknowledged. Module-level so the
-// mount effects can call it without declaration-order games; never throws.
-async function ackAndroid(purchases) {
-  if (!isAndroid || !IAPModule?.finishTransaction) return;
-  const list = Array.isArray(purchases) ? purchases : [];
-  for (const p of list) {
-    if (!needsAndroidAck(p, ALL_PRODUCT_IDS)) continue;
-    try {
-      await IAPModule.finishTransaction({ purchase: p, isConsumable: false });
-    } catch {
-      // Acknowledgement is idempotent; the next launch retries.
-    }
+const playToken = purchase => purchase.purchaseToken || purchase.purchaseTokenAndroid;
+
+async function finishDeliveredPurchase(purchase) {
+  if (!IAPModule?.finishTransaction) return;
+  if (isAndroid) {
+    if (!needsAndroidAck(purchase, ALL_PRODUCT_IDS)) return;
+    // The pinned Expo bridge reads only purchaseToken on Android.
+    if (!purchase.purchaseToken) purchase = { ...purchase, purchaseToken: playToken(purchase) };
   }
+  try {
+    await IAPModule.finishTransaction({ purchase, isConsumable: false });
+  } catch {
+    // Unfinished transactions are eligible for recovery from the store.
+  }
+}
+
+// Persist the complete grant in one native batch. Empty transaction markers
+// are inert to older readers and allow optional keys to clear in that batch.
+async function saveGrant(rows) {
+  const keys = rows.map(([key]) => key);
+  const previous = await AsyncStorage.multiGet(keys);
+  if (previous.length !== keys.length || previous.some(([key, value], i) =>
+    key !== keys[i] || (value !== null && typeof value !== 'string'))) {
+    throw new Error('Incomplete ownership cache read');
+  }
+  const changed = rows.filter(([, value], i) => value !== previous[i][1]);
+  if (!changed.length) return;
+  try {
+    await AsyncStorage.multiSet(changed.map(([key, value]) => [key, value ?? '']));
+    const confirmed = await AsyncStorage.multiGet(changed.map(([key]) => key));
+    if (confirmed.length !== changed.length || confirmed.some(([key, value], i) =>
+      key !== changed[i][0] || value !== (changed[i][1] ?? ''))) {
+      throw new Error('Incomplete ownership cache write');
+    }
+  } catch (error) {
+    // Android's native batch is transactional. iOS can report a partial file
+    // write. Restore the prior state if storage still accepts writes.
+    const writtenKeys = new Set(changed.map(([key]) => key));
+    const touched = previous.filter(([key]) => writtenKeys.has(key));
+    const existing = touched.filter(([, value]) => value != null);
+    const absent = touched.filter(([, value]) => value == null).map(([key]) => key);
+    if (existing.length) await AsyncStorage.multiSet(existing).catch(() => {});
+    if (absent.length) await AsyncStorage.multiRemove(absent).catch(() => {});
+    throw error;
+  }
+  const empty = changed.filter(([, value]) => value === null).map(([key]) => key);
+  if (empty.length) await AsyncStorage.multiRemove(empty).catch(() => {});
 }
 
 export function useIAP() {
   const [isPro,        setIsPro]        = useState(false);
+  const [ownedPlanState, setOwnedPlanState] = useState({ plan: 'loading', source: 'loading' });
   const [isPurchasing, setIsPurchasing] = useState(false);
   const [isRestoring,  setIsRestoring]  = useState(false);
   // Last purchase failure surfaced by the error listener, for the paywall UI.
@@ -129,17 +179,16 @@ export function useIAP() {
   const [lastPurchaseError, setLastPurchaseError] = useState(null);
   const [product,      setProduct]      = useState(null);      // lifetime (legacy)
   const [products,     setProducts]     = useState({});         // { lifetime, monthly }
-  // Default selection = lifetime (2026-08-15). Cohort data: month-3 retention
-  // is 11.11% on monthly vs 100% on annual, so a monthly subscriber is worth
-  // ~2-3 months x $3.99 (~$10 LTV) against $49.99 banked once for lifetime.
-  // Pre-selecting monthly pointed every buyer at the worst-LTV tier. Must stay
-  // a SELLABLE tier — never 'annual', which is retired from the paywall.
+  // Match the Lifetime offer selected by the public paywall.
   const [selectedTier, setSelectedTier] = useState('lifetime');
-  const [trialEligible, setTrialEligible] = useState(false);    // annual free-trial intro offer eligibility
+  const [trialEligible, setTrialEligible] = useState(false);    // current monthly introductory-offer eligibility
   // Gates the purchase-event listener until initConnection has run. See the
   // effect below — subscribing before connecting leaves the listener deaf.
   const [iapReady, setIapReady] = useState(false);
   const mounted = useRef(true);
+  // Retain the latest attempt after its promise settles: the matching native
+  // event can arrive later. Each new checkout replaces it with a fresh record.
+  const purchaseAttempt = useRef(null);
 
   // Track in-flight + completed product detail fetches so we never call
   // requestPurchase before Play Billing has the ProductDetails cached.
@@ -152,7 +201,23 @@ export function useIAP() {
   const fetchProductDetailsRef = useRef(null);
 
   const entitlementRevision = useRef(0);
+  const entitlementRecord = useRef({ unlocked: false, sku: null, identity: null, source: 'none' });
+  const hydration = useRef(null);
+  const readCachedOwnership = useRef(null);
+  const ensureOwnershipLoaded = useCallback(async () => {
+    const read = hydration.current;
+    if (!read) return false;
+    if (await read) return true;
+    if (!mounted.current || !readCachedOwnership.current) return false;
+    // Retry a partial read once per operation. Concurrent callers share the retry.
+    if (hydration.current === read) hydration.current = readCachedOwnership.current();
+    return hydration.current;
+  }, []);
+  const revokedTransactions = useRef(new Set());
+  const refreshInFlight = useRef(null);
+  const lastRefreshAt = useRef(null);
   const entitlementWrites = useRef(Promise.resolve());
+  const pendingDelivery = useRef(new Set());
   const writeEntitlement = useCallback(operation => {
     const next = entitlementWrites.current.then(operation, operation);
     entitlementWrites.current = next.catch(() => {});
@@ -180,180 +245,255 @@ export function useIAP() {
     return () => { mounted.current = false; };
   }, []);
 
-  // ── Load persisted Pro status, then re-verify subscription entitlements ────
-  // Fast path: trust the local flag immediately (instant Pro UI, works
-  // offline). Then, for SUBSCRIPTION unlocks only, re-check the store in the
-  // background so a cancelled/expired sub eventually re-locks. A positive
-  // store check refreshes PRO_VERIFIED_AT; only when the store POSITIVELY
-  // reports no entitlement for longer than the grace window is Pro revoked.
-  // Lifetime and legacy/'unknown' unlocks are never auto-revoked.
-  useEffect(() => {
-    let cancelled = false;
+  const canGrant = useCallback((p, source = 'transaction') => {
+    if (!isEntitlingPurchase(p, Platform.OS, ALL_PRODUCT_IDS, Date.now(), source)) return false;
+    const key = !isAndroid && identityKey(iosTransactionIdentity(p, ALL_PRODUCT_IDS));
+    return !key || !revokedTransactions.current.has(key);
+  }, []);
 
-    const reverifyEntitlement = async (recordedProduct) => {
-      const revision = entitlementRevision.current;
-      if (!IAPModule?.getAvailablePurchases) return;
+  const strongestOwned = useCallback((purchases, source) => {
+    const owned = (Array.isArray(purchases) ? purchases : []).filter(p => canGrant(p, source));
+    const recordedKey = identityKey(entitlementRecord.current.identity);
+    return owned.find(p => entitlingSku(p, ALL_PRODUCT_IDS) === PRO_PRODUCT_ID &&
+      identityKey(iosTransactionIdentity(p, ALL_PRODUCT_IDS)) === recordedKey) ||
+      owned.find(p => entitlingSku(p, ALL_PRODUCT_IDS) === PRO_PRODUCT_ID) || owned[0];
+  }, [canGrant]);
+
+  // Every grant uses the same eligibility/ordering rules, whether it arrives
+  // from checkout, Restore, a delayed update, or background recovery.
+  const persistPro = useCallback(async (receipt, productSku, purchase, query, source = 'transaction') => {
+    if (!(await ensureOwnershipLoaded())) return false;
+    if (!canGrant(purchase, source) || !mounted.current ||
+        (query && query.revision !== entitlementRevision.current)) return false;
+    entitlementRevision.current += 1;
+    if (query) query.revision = entitlementRevision.current;
+    const deliveryKey = isAndroid
+      ? playToken(purchase) || productSku
+      : identityKey(iosTransactionIdentity(purchase, ALL_PRODUCT_IDS)) || productSku;
+    pendingDelivery.current.add(deliveryKey);
+    return writeEntitlement(async () => {
+      if (!canGrant(purchase, source)) {
+        pendingDelivery.current.delete(deliveryKey);
+        return false;
+      }
+      const previous = entitlementRecord.current;
+      const keepPermanent = previous.unlocked && !revokedTransactions.current.has(identityKey(previous.identity)) &&
+        (previous.sku === PRO_PRODUCT_ID || previous.sku === 'unknown');
+      const keepPrevious = keepPermanent && (productSku !== PRO_PRODUCT_ID || previous.sku === PRO_PRODUCT_ID);
+      const sku = keepPrevious ? previous.sku : productSku;
+      const identity = keepPrevious ? previous.identity :
+        (previous.unlocked && previous.sku === 'unknown' ? null :
+          (!isAndroid ? iosTransactionIdentity(purchase, ALL_PRODUCT_IDS) : null));
+      const planSource = keepPrevious && previous.sku !== productSku ? previous.source : 'store';
+      // The refund listener must be able to match a grant while its write is in flight.
+      entitlementRecord.current = { unlocked: true, sku, identity, source: planSource };
       try {
-        // MUST warm the native product cache before querying entitlements: on
-        // iOS an unfetched SKU is invisible to getAvailablePurchases, so
-        // querying first makes every subscriber look unentitled. fetchProduct-
-        // Details also does initConnection and is deduped, so it replaces
-        // ensureConnection here rather than adding a second connect.
-        const cache = await fetchProductDetailsRef.current?.().catch(() => null);
-        const cacheWarm = canConfirmNoEntitlement(Platform.OS, cache?.resolvedProductIds, ALL_PRODUCT_IDS);
-        let purchasesTimer;
-        const result = await Promise.race([
-          IAPModule.getAvailablePurchases(),
-          new Promise((_, r) => { purchasesTimer = setTimeout(() => r(new Error('timeout')), 5000); }),
-        ]).finally(() => { if (purchasesTimer) clearTimeout(purchasesTimer); });
+        const rows = [
+          [PRO_KEY, 'true'], [PRO_VALIDATED, 'true'], [PRO_VERIFIED_AT, String(Date.now())],
+          [PRO_PRODUCT_KEY, sku], [PRO_TRANSACTION_KEY, identity ? JSON.stringify(identity) : null],
+          [PRO_PENDING_REVOCATION, null],
+        ];
+        if (!keepPrevious) rows.push([PRO_RECEIPT_KEY, receipt || 'verified']);
+        await saveGrant(rows);
+      } catch {
+        entitlementRecord.current = previous;
+        return false;
+      }
+      pendingDelivery.current.delete(deliveryKey);
+      if (mounted.current) {
+        setOwnedPlanState({ plan: planForSku(sku), source: planSource });
+        setIsPro(true);
+      }
+      return canGrant(purchase, source);
+    });
+  }, [canGrant, writeEntitlement, ensureOwnershipLoaded]);
 
-        if (!Array.isArray(result)) return; // ambiguous response — keep Pro
-        // Acknowledge before any early return below, and regardless of mount
-        // state: an unacknowledged purchase is refunded whether or not this
-        // screen is still alive.
-        ackAndroid(result);
-        if (cancelled || !mounted.current) return;
+  const persistCurrentPurchases = useCallback(async (purchases, best, revision, restoring = false) => {
+    const query = { revision };
+    const others = [];
+    if (isAndroid) {
+      const seen = new Set([playToken(best)]);
+      for (const purchase of purchases) {
+        if (!purchase) continue;
+        const token = playToken(purchase);
+        if (!token || seen.has(token) ||
+            !(needsAndroidAck(purchase, ALL_PRODUCT_IDS) || pendingDelivery.current.has(token)) ||
+            !canGrant(purchase, 'currentEntitlements')) continue;
+        seen.add(token);
+        others.push(purchase);
+      }
+    }
+    // Give each pending payment its own verified grant. Apply the strongest
+    // current purchase last so another subscription cannot replace its plan.
+    for (const purchase of [...others, best]) {
+      const receipt = restoring && purchase === best ? 'restored' : receiptFor(purchase);
+      const granted = await persistPro(receipt, entitlingSku(purchase, ALL_PRODUCT_IDS), purchase, query, 'currentEntitlements');
+      if (granted && isAndroid) await finishDeliveredPurchase(purchase);
+      if (purchase === best) return granted;
+    }
+  }, [canGrant, persistPro]);
 
-        const owned = result.filter(
-          (p) => !isPendingAndroid(p) && entitlingSku(p, ALL_PRODUCT_IDS)
-        );
-
-        if (owned.length > 0) {
-          // Entitlement confirmed — refresh the verification clock and refine
-          // the recorded product (prefer lifetime: the strongest claim).
-          const lifetimeOwned = owned.find(
-            (p) => entitlingSku(p, ALL_PRODUCT_IDS) === PRO_PRODUCT_ID
-          );
-          const best = lifetimeOwned || owned[0];
-          const bestSku =
-            entitlingSku(best, ALL_PRODUCT_IDS) || recordedProduct || 'unknown';
+  const reverifyEntitlement = useCallback(async () => {
+    if (!(await ensureOwnershipLoaded())) return;
+    let revision = entitlementRevision.current;
+    if (!IAPModule?.getAvailablePurchases) return;
+    try {
+      // The pinned native default is verified StoreKit currentEntitlements
+      // (onlyIncludeActiveItems=true), which includes billing-grace access.
+      // Its results are also filtered by this native product catalog.
+      const cache = await fetchProductDetailsRef.current?.().catch(() => null);
+      const cacheWarm = canConfirmNoEntitlement(Platform.OS, cache?.resolvedProductIds, ALL_PRODUCT_IDS);
+      if (!mounted.current || revision !== entitlementRevision.current) return;
+      const recordedIdentity = entitlementRecord.current.identity;
+      const recordedKey = identityKey(recordedIdentity);
+      // A finished refund may happen while the app is closed and never replay
+      // through Transaction.updates. The pinned iOS history API enumerates
+      // verified Transaction.all, including explicit revocation dates. Use it
+      // only as positive evidence for our exact saved transaction; historical
+      // ownership, missing rows and failed queries cannot grant or revoke Pro.
+      if (Platform.OS === 'ios' && recordedKey && !revokedTransactions.current.has(recordedKey) &&
+          typeof IAPModule.getPurchaseHistories === 'function') {
+        let historyTimer;
+        const history = await Promise.race([
+          Promise.resolve().then(() => IAPModule.getPurchaseHistories({
+            alsoPublishToEventListener: false, onlyIncludeActiveItems: false,
+          })),
+          new Promise((_, reject) => { historyTimer = setTimeout(() => reject(new Error('history timeout')), 5000); }),
+        ]).catch(() => null).finally(() => clearTimeout(historyTimer));
+        if (!mounted.current || revision !== entitlementRevision.current) return;
+        const matchingRefund = Array.isArray(history) && history.some(p =>
+          isRevokedIOS(p) && identityKey(iosTransactionIdentity(p, ALL_PRODUCT_IDS)) === recordedKey);
+        if (matchingRefund) {
+          revokedTransactions.current.add(recordedKey);
+          pendingDelivery.current.delete(recordedKey);
+          // Invalidate other queries begun before this positive refund proof,
+          // just as the live StoreKit listener does. Reconcile fresh below.
+          revision = ++entitlementRevision.current;
           await writeEntitlement(async () => {
-            if (revision !== entitlementRevision.current) return;
-            await AsyncStorage.setItem(PRO_VERIFIED_AT, String(Date.now())).catch(() => {});
-            await AsyncStorage.setItem(PRO_PRODUCT_KEY, String(bestSku)).catch(() => {});
+            if (!mounted.current || revision !== entitlementRevision.current ||
+                identityKey(entitlementRecord.current.identity) !== recordedKey) return;
+            await AsyncStorage.setItem(PRO_PENDING_REVOCATION, JSON.stringify(recordedIdentity)).catch(() => {});
           });
+          if (!mounted.current || revision !== entitlementRevision.current) return;
+        }
+      }
+      let purchasesTimer;
+      const result = await Promise.race([
+        IAPModule.getAvailablePurchases(),
+        new Promise((_, reject) => { purchasesTimer = setTimeout(() => reject(new Error('timeout')), 5000); }),
+      ]).finally(() => clearTimeout(purchasesTimer));
+      if (!mounted.current || revision !== entitlementRevision.current || !Array.isArray(result)) return;
+      const best = strongestOwned(result, 'currentEntitlements');
+      if (best) {
+        await persistCurrentPurchases(result, best, revision);
+        return;
+      }
+      if (!cacheWarm) return;
+      const recorded = entitlementRecord.current;
+      if (!recorded.unlocked) return;
+      const explicitlyRevoked = revokedTransactions.current.has(identityKey(recorded.identity));
+      // Empty/partial/offline results NEVER revoke Lifetime or old unknown
+      // unlocks. Only verified explicit revocation for their exact recorded
+      // transaction followed by a complete store check establishes revocation.
+      if (!explicitlyRevoked && recorded.sku !== SUB_MONTHLY_ID && recorded.sku !== SUB_ANNUAL_ID) return;
+      const verifiedAtRaw = await AsyncStorage.getItem(PRO_VERIFIED_AT).catch(() => null);
+      await writeEntitlement(async () => {
+        if (!mounted.current || revision !== entitlementRevision.current) return;
+        const verifiedAt = Number(verifiedAtRaw) || 0;
+        if (!explicitlyRevoked && !verifiedAt) {
+          await AsyncStorage.setItem(PRO_VERIFIED_AT, String(Date.now())).catch(() => {});
           return;
         }
-
-        // An empty result from a COLD cache is not evidence of no entitlement,
-        // it is evidence we never asked properly. Only a warm cache can make
-        // "no entitlement" trustworthy enough to revoke on.
-        if (!cacheWarm) return;
-
-        // Store positively reports no active entitlement.
-        if (recordedProduct !== SUB_MONTHLY_ID && recordedProduct !== SUB_ANNUAL_ID) {
-          return; // lifetime / legacy 'unknown' — never auto-revoke
+        if (!explicitlyRevoked && Date.now() - verifiedAt <= SUB_REVERIFY_GRACE_MS) return;
+        entitlementRevision.current += 1;
+        entitlementRecord.current = { unlocked: false, sku: null, identity: null, source: 'none' };
+        setOwnedPlanState({ plan: 'free', source: 'none' });
+        setIsPro(false);
+        for (const key of [PRO_KEY, PRO_RECEIPT_KEY, PRO_PRODUCT_KEY, PRO_VERIFIED_AT, PRO_TRANSACTION_KEY, PRO_PENDING_REVOCATION]) {
+          await AsyncStorage.removeItem(key).catch(() => {});
         }
+      });
+    } catch {
+      // Offline, failed or ambiguous queries preserve saved access.
+    }
+  }, [strongestOwned, persistCurrentPurchases, writeEntitlement, ensureOwnershipLoaded]);
 
-        const verifiedAtRaw = await AsyncStorage.getItem(PRO_VERIFIED_AT).catch(() => null);
-        await writeEntitlement(async () => {
-          // A purchase/restore may have succeeded while the old query or
-          // storage read was pending. Its newer grant always wins.
-          if (revision !== entitlementRevision.current || cancelled || !mounted.current) return;
-          const verifiedAt = Number(verifiedAtRaw) || 0;
-          if (!verifiedAt) {
-            await AsyncStorage.setItem(PRO_VERIFIED_AT, String(Date.now())).catch(() => {});
-            return;
-          }
-          if (Date.now() - verifiedAt > SUB_REVERIFY_GRACE_MS) {
-            setIsPro(false);
-            await AsyncStorage.removeItem(PRO_KEY).catch(() => {});
-            await AsyncStorage.removeItem(PRO_RECEIPT_KEY).catch(() => {});
-            await AsyncStorage.removeItem(PRO_PRODUCT_KEY).catch(() => {});
-            await AsyncStorage.removeItem(PRO_VERIFIED_AT).catch(() => {});
-          }
-        });
-      } catch {
-        // Store unreachable (offline / outage) — keep Pro. Field-first app:
-        // never punish a user for being off-grid.
-      }
-    };
+  const refreshEntitlement = useCallback(() => {
+    if (refreshInFlight.current) return refreshInFlight.current;
+    lastRefreshAt.current = Date.now();
+    const run = reverifyEntitlement().finally(() => {
+      if (refreshInFlight.current === run) refreshInFlight.current = null;
+    });
+    refreshInFlight.current = run;
+    return run;
+  }, [reverifyEntitlement]);
 
+  // Hydrate first for immediate offline access. Old keys remain valid; a
+  // legacy flag without receipt/identity must not be erased by an empty store.
+  // Even clean/free installs then recover owned entitlements automatically.
+  useEffect(() => {
+    let cancelled = false;
     const loadProStatus = async () => {
       const revision = entitlementRevision.current;
       try {
-        if (!AsyncStorage) return;
-
-        const [proFlag, receipt, validated, recordedProduct] = await Promise.all([
-          AsyncStorage.getItem(PRO_KEY).catch(() => null),
-          AsyncStorage.getItem(PRO_RECEIPT_KEY).catch(() => null),
-          AsyncStorage.getItem(PRO_VALIDATED).catch(() => null),
-          AsyncStorage.getItem(PRO_PRODUCT_KEY).catch(() => null),
+        // AsyncStorage returns null for an absent key. A rejected read leaves its
+        // contents unknown; never migrate, bill against, or overwrite that record.
+        const values = await Promise.all([
+          AsyncStorage.getItem(PRO_KEY).catch(() => undefined),
+          AsyncStorage.getItem(PRO_PRODUCT_KEY).catch(() => undefined),
+          AsyncStorage.getItem(PRO_TRANSACTION_KEY).catch(() => undefined),
+          AsyncStorage.getItem(PRO_PENDING_REVOCATION).catch(() => undefined),
         ]);
-
-        if (validated === 'true') {
-          if (proFlag === 'true') {
-            if (!cancelled && mounted.current) setIsPro(true);
-            // Background re-verification keeps subscription unlocks honest.
-            if (IAPModule) reverifyEntitlement(recordedProduct);
+        if (cancelled || !mounted.current || revision !== entitlementRevision.current) return false;
+        const [proFlag, recordedProduct, identityJSON, pendingRevocationJSON] = values;
+        const complete = !values.includes(undefined);
+        if (!complete && proFlag !== 'true') return false;
+        const sku = ALL_PRODUCT_IDS.includes(recordedProduct) ? recordedProduct : 'unknown';
+        let identity = null;
+        try {
+          const parsed = JSON.parse(identityJSON);
+          if (parsed?.productId === sku && typeof parsed.transactionId === 'string' && parsed.transactionId) {
+            identity = { productId: sku, transactionId: parsed.transactionId };
           }
-          return;
-        }
-
-        if (proFlag !== 'true') {
+        } catch {}
+        try {
+          const pending = JSON.parse(pendingRevocationJSON);
+          if (identity && identityKey(pending) === identityKey(identity)) revokedTransactions.current.add(identityKey(identity));
+        } catch {}
+        const unlocked = proFlag === 'true';
+        entitlementRecord.current = {
+          unlocked, sku: unlocked ? sku : null, identity: unlocked ? identity : null,
+          source: unlocked ? 'cache' : 'none',
+        };
+        setOwnedPlanState({ plan: unlocked ? planForSku(sku) : 'free', source: unlocked ? 'cache' : 'none' });
+        setIsPro(unlocked);
+        if (!complete) return false;
+        await writeEntitlement(async () => {
+          if (cancelled || revision !== entitlementRevision.current) return;
           await AsyncStorage.setItem(PRO_VALIDATED, 'true').catch(() => {});
-          return;
-        }
-
-        if (receipt) {
-          if (!cancelled && mounted.current) setIsPro(true);
-          await AsyncStorage.setItem(PRO_VALIDATED, 'true').catch(() => {});
-          if (!recordedProduct) await AsyncStorage.setItem(PRO_PRODUCT_KEY, 'unknown').catch(() => {});
-          return;
-        }
-
-        if (IAPModule && IAPModule.getAvailablePurchases) {
-          try {
-            // Warm the native product cache first — see reverifyEntitlement.
-            const cache = await fetchProductDetailsRef.current?.().catch(() => null);
-
-            let purchasesTimer;
-            const purchases = await Promise.race([
-              IAPModule.getAvailablePurchases(),
-              new Promise((_, r) => { purchasesTimer = setTimeout(() => r(new Error('timeout')), 5000); })
-            ]).finally(() => { if (purchasesTimer) clearTimeout(purchasesTimer); });
-
-            ackAndroid(purchases);
-
-            const ownedPro = (Array.isArray(purchases) ? purchases : []).filter(
-              (p) => !isPendingAndroid(p) && entitlingSku(p, ALL_PRODUCT_IDS)
-            );
-
-            await writeEntitlement(async () => {
-              if (revision !== entitlementRevision.current || cancelled || !mounted.current) return;
-              if (ownedPro.length > 0) {
-                if (!cancelled && mounted.current) setIsPro(true);
-                const lifetimeOwned = ownedPro.find(
-                  (p) => entitlingSku(p, ALL_PRODUCT_IDS) === PRO_PRODUCT_ID
-                );
-                const best = lifetimeOwned || ownedPro[0];
-                await AsyncStorage.setItem(PRO_RECEIPT_KEY, 'verified').catch(() => {});
-                await AsyncStorage.setItem(PRO_PRODUCT_KEY, String(entitlingSku(best, ALL_PRODUCT_IDS) || 'unknown')).catch(() => {});
-                await AsyncStorage.setItem(PRO_VERIFIED_AT, String(Date.now())).catch(() => {});
-              } else if (Array.isArray(purchases) && canConfirmNoEntitlement(Platform.OS, cache?.resolvedProductIds, ALL_PRODUCT_IDS)) {
-                if (!cancelled && mounted.current) setIsPro(false);
-                await AsyncStorage.removeItem(PRO_KEY).catch(() => {});
-              } else {
-                // A partial catalog or ambiguous query cannot disprove ownership.
-                if (!cancelled && mounted.current) setIsPro(true);
-              }
-            });
-          } catch {
-            if (!cancelled && mounted.current) setIsPro(true);
-          }
-        } else {
-          if (!cancelled && mounted.current) setIsPro(true);
-        }
-
-        await AsyncStorage.setItem(PRO_VALIDATED, 'true').catch(() => {});
-      } catch {
-        // Total failure — stay free, don't crash
-      }
+          if (unlocked && !recordedProduct) await AsyncStorage.setItem(PRO_PRODUCT_KEY, 'unknown').catch(() => {});
+        });
+        return true;
+      } catch { return false; }
     };
+    readCachedOwnership.current = loadProStatus;
+    hydration.current = loadProStatus();
+    hydration.current.then(() => { if (!cancelled && mounted.current) refreshEntitlement(); });
+    return () => { cancelled = true; readCachedOwnership.current = null; };
+  }, [refreshEntitlement, writeEntitlement]);
 
-    loadProStatus();
-    return () => { cancelled = true; };
-  }, []);
+  // Bounded, silent recovery for purchases completed while backgrounded.
+  useEffect(() => {
+    let state = AppState?.currentState;
+    const subscription = AppState?.addEventListener?.('change', next => {
+      const resumed = next === 'active' && state !== 'active';
+      state = next;
+      if (resumed && (lastRefreshAt.current == null || Date.now() - lastRefreshAt.current >= FOREGROUND_RECHECK_MS)) {
+        refreshEntitlement();
+      }
+    });
+    return () => subscription?.remove?.();
+  }, [refreshEntitlement]);
 
   // ── Fetch product + subscription details (cache-aware, dedup'd) ───────────
   // Returns sale details plus resolvedProductIds so callers can decide
@@ -454,8 +594,8 @@ export function useIAP() {
     return () => { cancelled = true; clearTimeout(t); };
   }, [fetchProductDetails]);
 
-  // ── Free-trial (introductory offer) eligibility for the annual sub ─────────
-  // Eligible = the annual product advertises a free trial AND the user has no
+  // ── Free-trial eligibility for the monthly subscription ──────────────────
+  // Eligible = the monthly product advertises a free trial AND the user has no
   // prior subscription purchase in the group (intro offers are per-group).
   // Drives the ProGate "Start free trial" CTA; falls back to the standard
   // paywall when the offer is unavailable or the user is ineligible. Read-only —
@@ -467,8 +607,8 @@ export function useIAP() {
       try {
         // Trial follows store config: eligible only if the monthly sub
         // currently advertises a free-trial intro offer. (Self-serve store
-        // trials were removed 2026-07-25; annual is retired and never fetched,
-        // so this stays false unless an offer is re-created on monthly.)
+        // trials were removed 2026-07-25; annual is fetched for existing access
+        // only, so this stays false unless an offer is re-created on monthly.)
         const hasTrial = detectFreeTrial(products.monthly).hasTrial;
         if (!hasTrial) {
           if (!cancelled && mounted.current) setTrialEligible(false);
@@ -494,44 +634,18 @@ export function useIAP() {
             ]) || [];
           }
         } catch { purchases = []; }
-        // Eligibility is not why we're here, but any unacknowledged purchase we
-        // happen to see is one more chance to beat Play's 72 h refund clock.
-        ackAndroid(purchases);
+        // A trial/history query cannot establish delivery. The current-ownership
+        // refresh acknowledges Play purchases after saving the paid record.
+        if (!cancelled && isAndroid && Array.isArray(purchases) && purchases.some(p => needsAndroidAck(p, ALL_PRODUCT_IDS))) {
+          await refreshEntitlement();
+        }
         if (!cancelled && mounted.current) setTrialEligible(!hasPriorSubscription(purchases));
       } catch {
         if (!cancelled && mounted.current) setTrialEligible(false);
       }
     })();
     return () => { cancelled = true; };
-  }, [products.monthly, ensureConnection]);
-
-  // ── Persist Pro unlock ─────────────────────────────────────────────────────
-  // Records WHICH product unlocked Pro (drives subscription re-verification)
-  // and stamps the verification clock.
-  const persistPro = useCallback(async (receipt = '', productSku = '') => {
-    entitlementRevision.current += 1;
-    if (mounted.current) setIsPro(true);
-
-    try {
-      if (!AsyncStorage) return;
-
-      await writeEntitlement(async () => {
-        const ops = [];
-        ops.push(AsyncStorage.setItem(PRO_KEY, 'true').catch(() => {}));
-        ops.push(AsyncStorage.setItem(PRO_VALIDATED, 'true').catch(() => {}));
-        ops.push(AsyncStorage.setItem(PRO_VERIFIED_AT, String(Date.now())).catch(() => {}));
-        if (productSku) {
-          ops.push(AsyncStorage.setItem(PRO_PRODUCT_KEY, String(productSku)).catch(() => {}));
-        }
-        if (receipt) {
-          ops.push(AsyncStorage.setItem(PRO_RECEIPT_KEY, receipt).catch(() => {}));
-        }
-        await Promise.all(ops);
-      });
-    } catch {
-      // Storage failed — isPro is still true in memory for this session
-    }
-  }, [writeEntitlement]);
+  }, [products.monthly, ensureConnection, refreshEntitlement]);
 
   // ── Connect BEFORE subscribing to purchase events ─────────────────────────
   // initConnection tears down StoreKit's Transaction.updates observer
@@ -576,21 +690,28 @@ export function useIAP() {
           if (!p) return;
           const resolvedSku = entitlingSku(p, ALL_PRODUCT_IDS);
           if (!resolvedSku) return;
-          // Android PENDING (purchaseState 2): payment not completed yet
-          // (cash/slow methods). Don't unlock — Play re-delivers the event
-          // once payment actually completes.
-          if (isAndroid && p.purchaseStateAndroid != null && Number(p.purchaseStateAndroid) === 2) return;
-          const receiptToken = p.transactionReceipt || p.transactionId ||
-            p.purchaseToken || p.purchaseTokenAndroid || 'verified';
-          await persistPro(receiptToken, resolvedSku);
-          try {
-            if (IAPModule.finishTransaction) {
-              await IAPModule.finishTransaction({ purchase: p, isConsumable: false });
+          if (!isAndroid && isRevokedIOS(p)) {
+            const key = identityKey(iosTransactionIdentity(p, ALL_PRODUCT_IDS));
+            if (key) {
+              revokedTransactions.current.add(key);
+              pendingDelivery.current.delete(key);
             }
-          } catch {
-            // finishTransaction failed — purchase is still recorded locally;
-            // StoreKit will re-deliver and we'll finish it next time.
+            if (!(await ensureOwnershipLoaded())) return;
+            // Invalidate queries begun before this verified StoreKit event.
+            entitlementRevision.current += 1;
+            await writeEntitlement(async () => {
+              if (key && identityKey(entitlementRecord.current.identity) === key) {
+                await AsyncStorage.setItem(PRO_PENDING_REVOCATION,
+                  JSON.stringify(iosTransactionIdentity(p, ALL_PRODUCT_IDS))).catch(() => {});
+              }
+            });
+            await reverifyEntitlement();
+          } else if (canGrant(p)) {
+            if (!(await persistPro(receiptFor(p), resolvedSku, p))) return;
+          } else {
+            return; // pending, expired, superseded or already revoked
           }
+          await finishDeliveredPurchase(p);
         } catch {
           // Never let a listener error crash the app.
         }
@@ -599,7 +720,7 @@ export function useIAP() {
       sub = null;
     }
     return () => { try { sub?.remove?.(); } catch {} };
-  }, [persistPro, iapReady]);
+  }, [persistPro, canGrant, reverifyEntitlement, writeEntitlement, iapReady, ensureOwnershipLoaded]);
 
   // ── Purchase ERROR listener ────────────────────────────────────────────────
   // The mirror of the update listener. requestPurchase's promise only rejects
@@ -624,11 +745,10 @@ export function useIAP() {
 
           // A deferred payment is a pending approval, not a failure.
           if (code === 'E_DEFERRED_PAYMENT') {
-            trackEvent('purchase_deferred');
-            if (mounted.current) setLastPurchaseError(null);
-            try {
-              Alert.alert(i18n.t('iap.paymentPendingTitle'), i18n.t('iap.paymentPendingBody'));
-            } catch {}
+            if (showPaymentPending(purchaseAttempt.current)) {
+              trackEvent('purchase_deferred');
+              if (mounted.current) setLastPurchaseError(null);
+            }
             return;
           }
 
@@ -670,6 +790,25 @@ export function useIAP() {
 
   // ── Purchase (supports lifetime IAP + subscriptions) ──────────────────────
   const purchase = useCallback(async (tier) => {
+    // Resolve cached ownership before checkout, including calls made from a
+    // stale screen. Loading/legacy/permanent access must never trigger repurchase.
+    if (!(await ensureOwnershipLoaded())) return;
+    if (!mounted.current) return;
+    if (pendingDelivery.current.size) {
+      await refreshEntitlement();
+      if (mounted.current && pendingDelivery.current.size) {
+        Alert.alert(i18n.t('iap.stillWaitingTitle'), i18n.t('iap.stillWaitingBody'));
+      }
+      return;
+    }
+
+    // Annual is retired from sale; it remains valid owned access.
+    const requestedTier = tier || selectedTier;
+    const effectiveTier = requestedTier === 'annual' ? 'monthly' : requestedTier;
+    const sub = isSubTier(effectiveTier);
+    const sku = tierToSku(effectiveTier);
+    if (!canPurchaseForRecord(entitlementRecord.current, sku)) return;
+
     if (!IAPModule) {
       try {
         Alert.alert(i18n.t('iap.unavailableTitle'), i18n.t('iap.unavailableBody'));
@@ -677,15 +816,9 @@ export function useIAP() {
       return;
     }
 
+    const attempt = { pendingNotified: false };
+    purchaseAttempt.current = attempt;
     if (mounted.current) setIsPurchasing(true);
-
-    // Normalize BEFORE anything is keyed off the tier: 'annual' is retired, so
-    // a stale value (persisted state, deep link) buys monthly instead of
-    // dead-ending on a product lookup that can no longer resolve.
-    const requestedTier = tier || selectedTier;
-    const effectiveTier = requestedTier === 'annual' ? 'monthly' : requestedTier;
-    const sub = isSubTier(effectiveTier);
-    const sku = tierToSku(effectiveTier);
 
     try {
       if (!IAPModule.requestPurchase) {
@@ -753,6 +886,10 @@ export function useIAP() {
 
       const purchaseRequest = { request, type: sub ? 'subs' : 'inapp' };
 
+      // A restore or delayed store event may have granted Lifetime while
+      // product details were loading. Recheck the live record before billing.
+      if (!canPurchaseForRecord(entitlementRecord.current, sku)) return;
+
       // Fire-and-forget: trackEvent swallows its own errors and never rejects,
       // so it cannot break checkout. Not awaited, to keep the sheet instant.
       trackEvent('purchase_attempt');
@@ -772,24 +909,18 @@ export function useIAP() {
       const purchases = Array.isArray(result) ? result : (result ? [result] : []);
       const matched = purchases.find(
         (p) => entitlingSku(p, [sku]) || entitlingSku(p, ALL_PRODUCT_IDS)
-      ) || purchases[0];
+      );
 
       // Android PENDING purchase (purchaseState 2): payment hasn't completed —
       // do NOT unlock. The purchaseUpdatedListener delivers the completed
       // purchase (possibly on a later launch) and unlocks then.
       if (matched && isAndroid &&
           matched.purchaseStateAndroid != null && Number(matched.purchaseStateAndroid) === 2) {
-        try {
-          Alert.alert(
-            i18n.t('iap.paymentPendingTitle'),
-            i18n.t('iap.paymentPendingBody')
-          );
-        } catch {}
+        if (showPaymentPending(attempt) && mounted.current) setLastPurchaseError(null);
         return;
       }
 
-      if (matched && (matched.transactionReceipt || matched.transactionId ||
-                      matched.purchaseToken || matched.purchaseTokenAndroid)) {
+      if (matched && canGrant(matched)) {
         const receiptToken =
           matched.transactionReceipt ||
           matched.transactionId ||
@@ -797,19 +928,16 @@ export function useIAP() {
           matched.purchaseTokenAndroid ||
           'verified';
 
-        await persistPro(receiptToken, sku);
+        const granted = await persistPro(receiptToken, entitlingSku(matched, ALL_PRODUCT_IDS), matched);
+        if (!granted) {
+          if (mounted.current && pendingDelivery.current.size) {
+            Alert.alert(i18n.t('iap.stillWaitingTitle'), i18n.t('iap.stillWaitingBody'));
+          }
+          return;
+        }
         trackEvent('purchase_success');
 
-        try {
-          if (IAPModule.finishTransaction) {
-            await IAPModule.finishTransaction({
-              purchase: matched,
-              isConsumable: false,
-            });
-          }
-        } catch {
-          // finishTransaction failed — purchase is still recorded locally
-        }
+        await finishDeliveredPurchase(matched);
       }
     } catch (e) {
       // iOS Ask to Buy / Screen Time: StoreKit defers rather than declines, and
@@ -818,10 +946,10 @@ export function useIAP() {
       // this the parent-approval flow reads as "Purchase failed" and, worse,
       // increments the purchase_failed canary that exists to detect outages.
       if (e?.code === 'E_DEFERRED_PAYMENT') {
-        trackEvent('purchase_deferred');
-        try {
-          Alert.alert(i18n.t('iap.paymentPendingTitle'), i18n.t('iap.paymentPendingBody'));
-        } catch {}
+        if (showPaymentPending(attempt)) {
+          trackEvent('purchase_deferred');
+          if (mounted.current) setLastPurchaseError(null);
+        }
         return;
       }
 
@@ -850,7 +978,7 @@ export function useIAP() {
     } finally {
       if (mounted.current) setIsPurchasing(false);
     }
-  }, [persistPro, selectedTier, products, fetchProductDetails, trialEligible]);
+  }, [persistPro, canGrant, selectedTier, products, fetchProductDetails, trialEligible, ensureOwnershipLoaded, refreshEntitlement]);
 
   // Lets the paywall dismiss the error banner without re-running a purchase.
   const clearPurchaseError = useCallback(() => {
@@ -878,6 +1006,11 @@ export function useIAP() {
       // never fetched is invisible to getAvailablePurchases, which is exactly
       // how RESTORE came to report "nothing to restore" to a paying annual
       // subscriber.
+      if (!(await ensureOwnershipLoaded())) {
+        Alert.alert(i18n.t('iap.restoreUnavailableTitle'), i18n.t('iap.restoreUnavailableBody'));
+        return;
+      }
+      const revision = entitlementRevision.current;
       const cache = await fetchProductDetails().catch(() => null);
 
       const purchases = await Promise.race([
@@ -887,20 +1020,15 @@ export function useIAP() {
         )
       ]);
 
-      ackAndroid(purchases);
-
-      const ownedPro = (Array.isArray(purchases) ? purchases : []).filter(
-        (p) => !isPendingAndroid(p) && entitlingSku(p, ALL_PRODUCT_IDS)
-      );
-
-      if (ownedPro.length > 0) {
-        // Record what restored (prefer lifetime — the strongest claim) so
-        // subscription re-verification knows what it's enforcing.
-        const lifetimeOwned = ownedPro.find(
-          (p) => entitlingSku(p, ALL_PRODUCT_IDS) === PRO_PRODUCT_ID
-        );
-        const best = lifetimeOwned || ownedPro[0];
-        await persistPro('restored', entitlingSku(best, ALL_PRODUCT_IDS) || 'unknown');
+      const best = strongestOwned(purchases, 'currentEntitlements');
+      if (best) {
+        const granted = await persistCurrentPurchases(purchases, best, revision, true);
+        if (!granted) {
+          if (mounted.current && pendingDelivery.current.size) {
+            Alert.alert(i18n.t('iap.restoreFailedTitle'), i18n.t('iap.tryAgain'));
+          }
+          return;
+        }
         try {
           Alert.alert(i18n.t('iap.restoredTitle'), i18n.t('iap.restoredBody'));
         } catch {}
@@ -923,10 +1051,12 @@ export function useIAP() {
     } finally {
       if (mounted.current) setIsRestoring(false);
     }
-  }, [persistPro, fetchProductDetails]);
+  }, [persistCurrentPurchases, strongestOwned, fetchProductDetails, ensureOwnershipLoaded]);
 
   return {
     isPro,
+    ownedPlan: ownedPlanState.plan,
+    ownedPlanSource: ownedPlanState.source,
     isPurchasing: isPurchasing || isRestoring,
     product,
     products,
